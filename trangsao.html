@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bầu trời đầy sao + Mặt trăng</title>
+  <style>
+    :root {
+      --bg-top: #0a1a35;   /* màu đỉnh trời xanh đậm hơn, giống ảnh tham chiếu */
+      --bg-bottom: #050b18; /* màu chân trời tối hơn */
+    }
+
+    html, body { height: 100%; margin: 0; }
+
+    body {
+      background: radial-gradient(1200px 600px at 50% -200px, var(--bg-top), transparent 60%),
+                  linear-gradient(var(--bg-top), var(--bg-bottom));
+      overflow: hidden;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+      color: #cdd6f4;
+    }
+
+    #starfield { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+    .hint {
+      position: fixed; left: 1rem; bottom: 1rem; font-size: 0.9rem; opacity: 0.7; user-select: none;
+      backdrop-filter: blur(6px); background: rgba(2, 4, 15, 0.35); padding: .5rem .75rem; border-radius: 10px;
+      border: 1px solid rgba(255,255,255,.08);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="starfield" aria-hidden="true"></canvas>
+  <div class="hint">★ ✨</div>
+
+  <script>
+    'use strict';
+
+    // ======= CẤU HÌNH NHANH =======
+    // Sao
+    const STAR_DENSITY = 0.00028;   // mật độ sao trên mỗi px^2 (0.00012–0.00035)
+    const STAR_SIZE_MIN = 0.5;      // bán kính sao nhỏ nhất (px)
+    const STAR_SIZE_MAX = 1.2;      // bán kính sao lớn nhất (px)
+    const TWINKLE_SPEED = 0.8;      // tốc độ lấp lánh (0.6–2.0)
+    const SHOOTING_STAR_RATE = 0.08;// sao băng/giây (xấp xỉ)
+
+    // Trăng
+    const MOON_ENABLED = true;              // bật/tắt trăng
+    const MOON_ANCHOR_X = 0.82;             // vị trí theo tỉ lệ bề rộng (0–1)
+    const MOON_ANCHOR_Y = 0.22;             // vị trí theo tỉ lệ bề cao (0–1)
+    const MOON_SIZE_RATIO = 0.085;          // r = ratio * min(width, height)
+    const MOON_GLOW_MULTIPLIER = 3.2;       // bán kính glow = mult * r
+    const MOON_DIMMING_STRENGTH = 0.7;      // bớt sáng sao quanh trăng (0–1)
+
+    // Màu sao (hơi xanh, trung tính, hơi vàng)
+    const STAR_TINTS = [
+      { r: 220, g: 235, b: 255 },
+      { r: 255, g: 255, b: 255 },
+      { r: 255, g: 244, b: 230 },
+    ];
+
+    const canvas = document.getElementById('starfield');
+    const ctx = canvas.getContext('2d');
+    let width = 0, height = 0, DPR = Math.max(1, window.devicePixelRatio || 1);
+
+    // ======= DỮ LIỆU TOÀN CỤC =======
+    let stars = [];
+    let shootingStars = [];
+    let moon = null; // {x, y, r, craters: [{x,y,r,a}], dimmingAt(x,y)}
+
+    function resize() {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      DPR = Math.max(1, window.devicePixelRatio || 1);
+
+      canvas.width = Math.floor(width * DPR);
+      canvas.height = Math.floor(height * DPR);
+      canvas.style.width = width + 'px';
+      canvas.style.height = height + 'px';
+
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.imageSmoothingEnabled = false; // điểm sao sắc nét
+
+      createStars();
+      updateMoon();
+    }
+
+    // ======= SAO =======
+    function createStars() {
+      const targetCount = clamp(Math.round(width * height * STAR_DENSITY), 120, 900);
+      stars = new Array(targetCount).fill(null).map(() => makeStar());
+    }
+
+    function makeStar() {
+      const r = rand(STAR_SIZE_MIN, STAR_SIZE_MAX);
+      const baseAlpha = rand(0.55, 0.95) * (r / STAR_SIZE_MAX + 0.5);
+      const tint = STAR_TINTS[(Math.random() * STAR_TINTS.length) | 0];
+      return {
+        x: Math.random() * width,
+        y: Math.random() * height,
+        r,
+        baseAlpha,
+        twinkleAmp: rand(0.1, 0.35) * baseAlpha,
+        twinkleSpeed: rand(0.6, 1.2) * TWINKLE_SPEED,
+        twinklePhase: Math.random() * Math.PI * 2,
+        driftX: rand(-0.015, 0.015),
+        driftY: rand(-0.012, 0.012),
+        tint,
+        spikes: Math.random() < 0.08,
+        spikeLen: rand(8, 18),
+        spikeWidth: rand(0.6, 1.1)
+      };
+    }
+
+    // ======= TRĂNG =======
+    function updateMoon() {
+      if (!MOON_ENABLED) { moon = null; return; }
+      const r = Math.max(12, Math.min(180, Math.round(Math.min(width, height) * MOON_SIZE_RATIO)));
+      const x = Math.round(width * MOON_ANCHOR_X);
+      const y = Math.round(height * MOON_ANCHOR_Y);
+      // tạo các hố trăng (craters) cố định theo lần resize
+      const count = Math.round(14 + (r / 8));
+      const craters = [];
+      for (let i = 0; i < count; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const dist = rand(r * 0.15, r * 0.72);
+        const cx = x + Math.cos(ang) * dist;
+        const cy = y + Math.sin(ang) * dist;
+        const cr = rand(r * 0.01, r * 0.06);
+        craters.push({ x: cx, y: cy, r: cr, a: rand(0.10, 0.28) });
+      }
+      moon = {
+        x, y, r, craters,
+        dimmingAt(px, py) {
+          const d = Math.hypot(px - x, py - y);
+          const inner = r * 1.2, outer = r * MOON_GLOW_MULTIPLIER;
+          if (d >= outer) return 1;
+          const t = clamp((d - inner) / Math.max(1, (outer - inner)), 0, 1);
+          // gần trăng giảm alpha mạnh hơn
+          return 1 - (1 - t) * MOON_DIMMING_STRENGTH;
+        }
+      };
+    }
+
+    function drawMoon() {
+      if (!moon) return;
+      const { x, y, r } = moon;
+
+      // Glow ngoài
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const glow = ctx.createRadialGradient(x, y, r * 0.2, x, y, r * MOON_GLOW_MULTIPLIER);
+      glow.addColorStop(0, 'rgba(255,255,230,0.20)');
+      glow.addColorStop(1, 'rgba(255,255,230,0.00)');
+      ctx.fillStyle = glow;
+      ctx.beginPath(); ctx.arc(x, y, r * MOON_GLOW_MULTIPLIER, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+
+      // Đĩa trăng (gradient để tạo khối)
+      const body = ctx.createRadialGradient(x - r * 0.35, y - r * 0.35, r * 0.3, x, y, r);
+      body.addColorStop(0, 'rgba(255,255,245,1)');
+      body.addColorStop(0.7, 'rgba(246,244,232,1)');
+      body.addColorStop(1, 'rgba(232,228,210,1)');
+      ctx.fillStyle = body;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+
+      // Hố trăng (craters)
+      for (const c of moon.craters) {
+        const crater = ctx.createRadialGradient(c.x - c.r * 0.35, c.y - c.r * 0.35, c.r * 0.2, c.x, c.y, c.r);
+        crater.addColorStop(0, `rgba(120,120,120,${c.a * 0.8})`);
+        crater.addColorStop(1, `rgba(80,80,80,${c.a})`);
+        ctx.fillStyle = crater;
+        ctx.beginPath(); ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // Viền sáng mỏng
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = Math.max(0.5, r * 0.02);
+      ctx.beginPath(); ctx.arc(x, y, r - ctx.lineWidth * 0.5, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // ======= NGÂN HÀ =======
+    function drawMilkyWay() {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.translate(width * 0.18, -height * 0.1);
+      ctx.rotate(-0.18);
+      const gw = width * 1.4;
+      const gh = height * 1.6;
+      const grad = ctx.createLinearGradient(0, 0, 0, gh);
+      grad.addColorStop(0.00, 'rgba(140,170,255,0.035)');
+      grad.addColorStop(0.30, 'rgba(180,200,255,0.060)');
+      grad.addColorStop(0.55, 'rgba(255,255,255,0.085)');
+      grad.addColorStop(0.80, 'rgba(160,190,255,0.055)');
+      grad.addColorStop(1.00, 'rgba(120,150,240,0.030)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(-gw * 0.2, 0, gw, gh);
+      ctx.restore();
+    }
+
+    // ======= VÒNG LẶP =======
+    let last = performance.now();
+    function frame(now) {
+      const dt = now - last; last = now;
+      ctx.clearRect(0, 0, width, height);
+
+      drawMilkyWay();
+      drawMoon();
+
+      // Sao
+      for (let s of stars) {
+        s.x += s.driftX * dt; s.y += s.driftY * dt;
+        if (s.x < -5) s.x = width + 5; else if (s.x > width + 5) s.x = -5;
+        if (s.y < -5) s.y = height + 5; else if (s.y > height + 5) s.y = -5;
+
+        const t = now * 0.001 * s.twinkleSpeed + s.twinklePhase;
+        let alpha = clamp(s.baseAlpha + Math.sin(t) * s.twinkleAmp, 0.25, 1);
+        if (moon) alpha *= moon.dimmingAt(s.x, s.y);
+
+        const { r: rr, g: gg, b: bb } = s.tint;
+        const haloR = s.r * 1.9;
+        const g = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, haloR);
+        g.addColorStop(0.0, `rgba(${rr}, ${gg}, ${bb}, ${alpha * 0.40})`);
+        g.addColorStop(0.6, `rgba(${rr}, ${gg}, ${bb}, ${alpha * 0.16})`);
+        g.addColorStop(1.0, `rgba(${rr}, ${gg}, ${bb}, 0)`);
+        ctx.fillStyle = g; ctx.beginPath(); ctx.arc(s.x, s.y, haloR, 0, Math.PI * 2); ctx.fill();
+
+        ctx.fillStyle = `rgba(${rr}, ${gg}, ${bb}, ${Math.min(1, 0.92 * alpha + 0.08)})`;
+        ctx.beginPath(); ctx.arc(s.x, s.y, Math.max(0.4, s.r * 0.9), 0, Math.PI * 2); ctx.fill();
+
+        if (s.spikes) {
+          ctx.save(); ctx.globalAlpha = 0.6 * alpha; ctx.strokeStyle = `rgba(${rr}, ${gg}, ${bb}, ${0.6 * alpha})`; ctx.lineWidth = s.spikeWidth;
+          ctx.beginPath(); ctx.moveTo(s.x, s.y - s.spikeLen); ctx.lineTo(s.x, s.y + s.spikeLen); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(s.x - s.spikeLen, s.y); ctx.lineTo(s.x + s.spikeLen, s.y); ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Xác suất xuất hiện sao băng
+      if (Math.random() < SHOOTING_STAR_RATE * dt / 1000) spawnShootingStar();
+
+      // Sao băng
+      for (let i = shootingStars.length - 1; i >= 0; i--) {
+        const sh = shootingStars[i]; sh.age += dt; sh.x += sh.vx * dt; sh.y += sh.vy * dt;
+        const p = sh.age / sh.life; const fade = Math.max(0, 1 - p); const tail = sh.length * fade;
+        const ang = Math.atan2(sh.vy, sh.vx); const tx = Math.cos(ang) * -tail; const ty = Math.sin(ang) * -tail;
+        const grad = ctx.createLinearGradient(sh.x, sh.y, sh.x + tx, sh.y + ty);
+        grad.addColorStop(0, `rgba(255,255,255,${0.9 * fade})`); grad.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.strokeStyle = grad; ctx.lineWidth = sh.width; ctx.beginPath(); ctx.moveTo(sh.x + tx, sh.y + ty); ctx.lineTo(sh.x, sh.y); ctx.stroke();
+        const head = ctx.createRadialGradient(sh.x, sh.y, 0, sh.x, sh.y, 6);
+        head.addColorStop(0, `rgba(255,255,255,${0.8 * fade})`); head.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = head; ctx.beginPath(); ctx.arc(sh.x, sh.y, 6, 0, Math.PI * 2); ctx.fill();
+        const out = sh.x < -200 || sh.x > width + 200 || sh.y < -200 || sh.y > height + 200;
+        if (p >= 1 || out) shootingStars.splice(i, 1);
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    // ======= TƯƠNG TÁC =======
+    canvas.addEventListener('dblclick', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left; const y = e.clientY - rect.top;
+      spawnShootingStar(x - 60, y - 60, 1.6, 0.9);
+    });
+    let dragStart = null;
+    canvas.addEventListener('pointerdown', (e) => { dragStart = { x: e.clientX, y: e.clientY }; });
+    window.addEventListener('pointerup', (e) => {
+      if (!dragStart) return;
+      const dx = e.clientX - dragStart.x; const dy = e.clientY - dragStart.y;
+      const rect = canvas.getBoundingClientRect(); const x = dragStart.x - rect.left; const y = dragStart.y - rect.top;
+      if (Math.hypot(dx, dy) > 10) spawnShootingStar(x, y, Math.max(0.6, dx / 80), Math.max(0.4, dy / 80));
+      dragStart = null;
+    });
+
+    // ======= SAO BĂNG =======
+    function spawnShootingStar(x = null, y = null, vx = null, vy = null) {
+      const startX = x ?? rand(-0.1 * width, 0.3 * width);
+      const startY = y ?? rand(-0.1 * height, 0.3 * height);
+      const speed = rand(900, 1400) / 1000; // px/ms
+      const angle = Math.atan2(vy ?? rand(0.6, 1.0), vx ?? rand(1.2, 1.8));
+      const vxpx = Math.cos(angle) * speed; const vypy = Math.sin(angle) * speed;
+      shootingStars.push({ x: startX, y: startY, vx: vxpx, vy: vypy, life: rand(450, 900), age: 0, length: rand(120, 220), width: rand(1.0, 2.2) });
+    }
+
+    // ======= TIỆN ÍCH =======
+    function rand(min, max) { return Math.random() * (max - min) + min; }
+    function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+    // ======= SELF-TEST (bắt lỗi sớm) =======
+    (function selfTest() {
+      try {
+        console.assert(Array.isArray(stars), 'stars phải là mảng');
+        console.assert(typeof createStars === 'function', 'createStars tồn tại');
+      } catch (e) { console.error('[SelfTest:init] Failed', e); }
+    })();
+
+    window.addEventListener('resize', resize);
+    resize();
+
+    (function selfTestAfterResize() {
+      try {
+        console.assert(stars.length >= 120, 'số lượng sao tối thiểu 120');
+        const s = makeStar();
+        console.assert(Number.isFinite(s.x) && Number.isFinite(s.y), 'toạ độ sao hợp lệ');
+        console.assert(s.r >= STAR_SIZE_MIN && s.r <= STAR_SIZE_MAX, 'bán kính sao hợp lệ');
+        if (MOON_ENABLED) {
+          console.assert(moon && moon.r > 0, 'moon khởi tạo');
+          const centerDim = moon.dimmingAt(moon.x, moon.y);
+          console.assert(centerDim < 0.5 + 1e-6, 'sao gần trăng bị dim đáng kể');
+        }
+        console.log('[SelfTest] Passed');
+      } catch (err) { console.error('[SelfTest] Failed', err); }
+    })();
+
+    requestAnimationFrame((t) => { last = t; frame(t); });
+  </script>
+</body>
+</html>
